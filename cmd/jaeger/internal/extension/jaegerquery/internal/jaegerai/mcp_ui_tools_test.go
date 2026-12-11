@@ -115,6 +115,46 @@ func TestDispatchUIToolCall(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "show_chart", "the tool-call lifecycle is emitted to the browser stream")
 }
 
+func TestDispatchUIToolCallAfterRunCancelled(t *testing.T) {
+	// The browser disconnected mid-turn: the run's context is cancelled but the
+	// run has not yet noticed. The dispatch must report failure to the agent
+	// rather than an ack for a tool call that never reached the browser.
+	rec := httptest.NewRecorder()
+	ctx, cancel := context.WithCancel(context.Background())
+	run := newAGUIRun(ctx, rec, "t", "r")
+	run.startRun()
+	cancel()
+
+	res := emitUIToolCall(run, "navigate", json.RawMessage(`{"path":"/traces"}`))
+	assert.True(t, res.IsError, "a run closed mid-request is reported as a tool error, not a dispatched ack")
+	assert.NotContains(t, rec.Body.String(), "TOOL_CALL_START", "no tool-call frames reach the closed stream")
+}
+
+// failingUIWriter fails every write once fail is set, simulating a broken SSE stream.
+type failingUIWriter struct {
+	*httptest.ResponseRecorder
+	fail bool
+}
+
+func (f *failingUIWriter) Write(p []byte) (int, error) {
+	if f.fail {
+		return 0, errors.New("broken pipe")
+	}
+	return f.ResponseRecorder.Write(p)
+}
+
+func TestDispatchUIToolCallWriteFailure(t *testing.T) {
+	// A write error on the browser stream marks the run closed, so the dispatch
+	// must report the tool call as undelivered rather than as dispatched.
+	w := &failingUIWriter{ResponseRecorder: httptest.NewRecorder()}
+	run := newAGUIRun(context.Background(), w, "t", "r")
+	run.startRun()
+	w.fail = true
+
+	res := emitUIToolCall(run, "navigate", json.RawMessage(`{"path":"/traces"}`))
+	assert.True(t, res.IsError, "a failed stream write is reported as a tool error, not a dispatched ack")
+}
+
 func TestNewUIToolCallID(t *testing.T) {
 	a := newUIToolCallID("show_chart")
 	b := newUIToolCallID("show_chart")

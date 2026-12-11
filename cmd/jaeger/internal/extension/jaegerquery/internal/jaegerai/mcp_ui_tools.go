@@ -198,7 +198,9 @@ func emitUIToolCall(run *aguiRun, toolName string, rawArgs json.RawMessage) *mcp
 			return uiToolErrorResult(fmt.Sprintf("invalid JSON arguments for tool %q: %v", toolName, err))
 		}
 	}
-	run.EmitUIToolCall(newUIToolCallID(toolName), toolName, args)
+	if !run.EmitUIToolCall(newUIToolCallID(toolName), toolName, args) {
+		return uiToolErrorResult(fmt.Sprintf("AG-UI run closed for tool %q", toolName))
+	}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("ui tool %q dispatched to the browser", toolName)}},
 	}

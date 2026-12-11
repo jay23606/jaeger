@@ -178,16 +178,22 @@ func (c *aguiRun) closeText() {
 // TOOL_CALL_END lifecycle for a UI tool the agent invoked via the
 // turn-scoped MCP endpoint, writing the events onto the browser SSE stream so
 // the frontend executes the tool. It acquires c.mu like the other entry points,
-// so it is safe to call concurrently with the SessionUpdate path.
-func (c *aguiRun) EmitUIToolCall(toolCallID, toolName string, rawArgs any) {
+// so it is safe to call concurrently with the SessionUpdate path. It reports
+// whether the events were delivered: false means the run was already closed or
+// the stream failed while writing, so the browser never received the call.
+func (c *aguiRun) EmitUIToolCall(toolCallID, toolName string, rawArgs any) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
 	c.closeText()
 	c.emit(aguievents.NewToolCallStartEvent(toolCallID, toolName))
 	if rawArgs != nil {
 		c.emit(aguievents.NewToolCallArgsEvent(toolCallID, marshalToolArgsDelta(rawArgs)))
 	}
 	c.emit(aguievents.NewToolCallEndEvent(toolCallID))
+	return !c.closed
 }
 
 var _ acp.Client = (*acpClient)(nil)
