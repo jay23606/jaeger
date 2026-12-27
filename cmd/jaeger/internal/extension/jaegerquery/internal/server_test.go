@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"net"
 	"net/http"
@@ -1797,6 +1798,68 @@ func TestInitRouterOTLPProxy(t *testing.T) {
 
 		_, _, err := initRouter(context.Background(), querySvc.qs, nil, &opts, noBackendCaps, tenancyMgr, telset)
 		require.ErrorContains(t, err, "invalid OTLP proxy target")
+	})
+}
+
+func TestOTLPProxyErrorHandler(t *testing.T) {
+	telset := initTelSet(zaptest.NewLogger(t), nooptrace.NewTracerProvider())
+	querySvc := makeQuerySvc()
+	tenancyMgr := noopTenancyMgr()
+
+	t.Run("body over the limit is answered with 413", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(upstream.Close)
+
+		opts := DefaultQueryOptions()
+		opts.OTLPProxy = configoptional.Some(OTLPProxyConfig{Target: upstream.URL})
+
+		handler, cs, err := initRouter(context.Background(), querySvc.qs, nil, &opts, noBackendCaps, tenancyMgr, telset)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cs.Close()) })
+
+		req := httptest.NewRequest(http.MethodPost, "/api/otlp/v1/traces", strings.NewReader(strings.Repeat("x", 1024)))
+		rr := httptest.NewRecorder()
+		// The HTTP server applies the body limit; reproduce it for this request.
+		req.Body = http.MaxBytesReader(rr, req.Body, 64)
+		handler.ServeHTTP(rr, req)
+
+		require.Equal(t, http.StatusRequestEntityTooLarge, rr.Code,
+			"a body over the limit must be 413 so that the client does not retry it, not 502")
+	})
+
+	t.Run("unreachable receiver is answered with 502", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		target := upstream.URL
+		upstream.Close()
+
+		opts := DefaultQueryOptions()
+		opts.OTLPProxy = configoptional.Some(OTLPProxyConfig{Target: target})
+
+		handler, cs, err := initRouter(context.Background(), querySvc.qs, nil, &opts, noBackendCaps, tenancyMgr, telset)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cs.Close()) })
+
+		req := httptest.NewRequest(http.MethodPost, "/api/otlp/v1/traces", strings.NewReader("payload"))
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+
+		require.Equal(t, http.StatusBadGateway, rr.Code)
+	})
+
+	t.Run("error handler maps errors to status codes", func(t *testing.T) {
+		handle := otlpProxyErrorHandler(zaptest.NewLogger(t))
+		req := httptest.NewRequest(http.MethodPost, "/api/otlp/v1/traces", nil)
+
+		rr := httptest.NewRecorder()
+		handle(rr, req, fmt.Errorf("copy body: %w", &http.MaxBytesError{Limit: 1}))
+		require.Equal(t, http.StatusRequestEntityTooLarge, rr.Code)
+
+		rr = httptest.NewRecorder()
+		handle(rr, req, errors.New("receiver is down"))
+		require.Equal(t, http.StatusBadGateway, rr.Code)
 	})
 }
 

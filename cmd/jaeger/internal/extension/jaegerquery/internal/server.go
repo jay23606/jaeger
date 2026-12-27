@@ -331,6 +331,7 @@ func registerOTLPProxy(r *http.ServeMux, queryOpts *QueryOptions, telset telemet
 		return fmt.Errorf("invalid OTLP proxy target %q: %w", cfg.Target, err)
 	}
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.ErrorHandler = otlpProxyErrorHandler(telset.Logger)
 	prefix := otlpProxyPathPrefix(queryOpts.BasePath)
 	instrumented := otelhttp.NewHandler(
 		http.StripPrefix(prefix, proxy),
@@ -343,6 +344,21 @@ func registerOTLPProxy(r *http.ServeMux, queryOpts *QueryOptions, telset telemet
 		zap.String("path_prefix", prefix+"/v1/"),
 		zap.String("target", cfg.Target))
 	return nil
+}
+
+// otlpProxyErrorHandler answers a failed OTLP proxy request. A request body over the
+// server's size limit is answered with 413, so that a client does not retry it; any
+// other failure, such as an unreachable receiver, is answered with 502.
+func otlpProxyErrorHandler(logger *zap.Logger) func(http.ResponseWriter, *http.Request, error) {
+	return func(w http.ResponseWriter, _ *http.Request, err error) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			logger.Debug("OTLP proxy request body exceeds the size limit", zap.Error(err))
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		logger.Warn("OTLP proxy error", zap.Error(err))
+		w.WriteHeader(http.StatusBadGateway)
+	}
 }
 
 func createHTTPServer(
